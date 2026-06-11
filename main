@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive Food Plating AI</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #1a1a1a;
+            font-family: Arial, sans-serif;
+            overflow: hidden;
+            color: white;
+        }
+        #container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+        }
+        /* Video kamera disembunyikan / ditaruh di pojok kecil sebagai preview */
+        #webcam {
+            position: absolute;
+            bottom: 10px;
+            right: 10px;
+            width: 200px;
+            height: 150px;
+            transform: scaleX(-1); /* Mirroring */
+            border: 2px solid #fff;
+            border-radius: 8px;
+            z-index: 10;
+        }
+        #canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 5;
+        }
+        #info-panel {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            background: rgba(0,0,0,0.7);
+            padding: 15px;
+            border-radius: 8px;
+            z-index: 20;
+            max-width: 300px;
+        }
+        h3 { margin-top: 0; color: #ffdf00; }
+        ul { padding-left: 20px; margin: 5px 0; font-size: 13px; }
+    </style>
+</head>
+<body>
+
+<div id="container">
+    <div id="info-panel">
+        <h3>Menu Interaktif</h3>
+        <p>Angkat Jari untuk Spawning:</p>
+        <strong>Tangan Kanan:</strong>
+        <ul>
+            <li>Telunjuk $\rightarrow$ Gambar A</li>
+            <li>Tengah $\rightarrow$ Gambar B</li>
+            <li>Manis $\rightarrow$ Gambar C</li>
+        </ul>
+        <strong>Tangan Kiri:</strong>
+        <ul>
+            <li>Telunjuk $\rightarrow$ Gambar D</li>
+            <li>Tengah $\rightarrow$ Gambar E</li>
+            <li>Manis $\rightarrow$ Gambar F</li>
+        </ul>
+        <p><small>*Dekatkan asset A-F hingga bertabrakan untuk membuat Gambar G (Bahan Utama) & membuka 7 bahan ekstra!</small></p>
+    </div>
+
+    <video id="webcam" autoplay playsinline></video>
+    <canvas id="canvas"></canvas>
+</div>
+
+<script>
+const videoElement = document.getElementById('webcam');
+const canvasElement = document.getElementById('canvas');
+const canvasCtx = canvasElement.getContext('2d');
+
+// Mengatur ukuran canvas penuh
+function resizeCanvas() {
+    canvasElement.width = window.innerWidth;
+    canvasElement.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ==========================================
+// CONFIG & PATH ASSET (Bisa Diganti Custom)
+// ==========================================
+const ASSET_SOURCES = {
+    piring: 'https://placehold.co/400x400/bfbfbf/333333?text=PIRING+UTAMA', // Asset Piring Besar
+    A: 'https://placehold.co/100x100/ff9999/333333?text=A',
+    B: 'https://placehold.co/100x100/99ff99/333333?text=B',
+    C: 'https://placehold.co/100x100/9999ff/333333?text=C',
+    D: 'https://placehold.co/100x100/ffff99/333333?text=D',
+    E: 'https://placehold.co/100x100/ff99ff/333333?text=E',
+    F: 'https://placehold.co/100x100/99ffff/333333?text=F',
+    G: 'https://placehold.co/150x150/ff5500/ffffff?text=Gambar+G', // Hasil Gabungan
+    // 7 Asset Tambahan Bonus (Terbuka setelah G muncul)
+    X1: 'https://placehold.co/80x80/e67e22/ffffff?text=+1',
+    X2: 'https://placehold.co/80x80/2ecc71/ffffff?text=+2',
+    X3: 'https://placehold.co/80x80/9b59b6/ffffff?text=+3',
+    X4: 'https://placehold.co/80x80/f1c40f/ffffff?text=+4',
+    X5: 'https://placehold.co/80x80/1abc9c/ffffff?text=+5',
+    X6: 'https://placehold.co/80x80/e74c3c/ffffff?text=+6',
+    X7: 'https://placehold.co/80x80/34495e/ffffff?text=+7'
+};
+
+// Preloading Images
+const images = {};
+Object.keys(ASSET_SOURCES).forEach(key => {
+    images[key] = new Image();
+    images[key].src = ASSET_SOURCES[key];
+});
+
+// State Game / Interactive
+let itemsInScene = [];
+let isGUnlocked = false; 
+let activeDraggedItem = null;
+
+// Menginisialisasi Piring Utama di Tengah Layar
+const piringAsset = {
+    id: 'piring',
+    type: 'piring',
+    x: window.innerWidth / 2 - 200,
+    y: window.innerHeight / 2 - 200,
+    w: 400,
+    h: 400,
+    isStatic: true // Piring menetap di tengah
+};
+
+// Cooldown tracker agar jari tidak spawn ratusan item sekaligus
+let lastSpawnTime = 0;
+const SPAWN_COOLDOWN = 1500; // 1.5 detik
+
+// ==========================================
+// LOGIKA SPAWNING & MANIPULASI
+// ==========================================
+function spawnItem(type, x, y) {
+    const now = Date.now();
+    if (now - lastSpawnTime < SPAWN_COOLDOWN) return;
+    
+    // Jangan spawn asset tambahan jika belum di-unlock
+    if (['X1','X2','X3','X4','X5','X6','X7'].includes(type) && !isGUnlocked) return;
+
+    let w = 100, h = 100;
+    if (type === 'G') { w = 150; h = 150; }
+    if (type.startsWith('X')) { w = 80; h = 80; }
+
+    itemsInScene.push({
+        id: type + '_' + now,
+        type: type,
+        x: x - w/2,
+        y: y - h/2,
+        w: w,
+        h: h
+    });
+    lastSpawnTime = now;
+}
+
+// Deteksi Tabrakan (AABB Collision) dan Penggabungan ke G
+function checkCollisions() {
+    if (itemsInScene.length < 2) return;
+
+    for (let i = 0; i < itemsInScene.length; i++) {
+        for (let j = i + 1; j < itemsInScene.length; j++) {
+            let item1 = itemsInScene[i];
+            let item2 = itemsInScene[j];
+
+            // Cari item dari kategori dasar A-F yang bertabrakan
+            const baseLetters = ['A', 'B', 'C', 'D', 'E', 'F'];
+            if (baseLetters.includes(item1.type) && baseLetters.includes(item2.type)) {
+                
+                // Rumus deteksi overlap kotak
+                if (item1.x < item2.x + item2.w &&
+                    item1.x + item1.w > item2.x &&
+                    item1.y < item2.y + item2.h &&
+                    item1.y + item1.h > item2.y) {
+                    
+                    // Hitung titik tengah tabrakan untuk memunculkan G
+                    let midX = (item1.x + item2.x) / 2;
+                    let midY = (item1.y + item2.y) / 2;
+
+                    // Hapus kedua item yang bertabrakan
+                    itemsInScene = itemsInScene.filter(item => item.id !== item1.id && item.id !== item2.id);
+
+                    // Unlock Fitur G & Bonus Asset
+                    isGUnlocked = true;
+                    
+                    // Spawn Gambar G otomatis
+                    spawnItem('G', midX + 50, midY + 50);
+
+                    // Otomatis spawn 7 asset tambahan di area atas agar user bisa menatanya
+                    setTimeout(() => {
+                        for(let k=1; k<=7; k++) {
+                            spawnItem(`X${k}`, 80 * k + 50, 80);
+                        }
+                    }, 500);
+                    
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ==========================================
+// DETEKSI TRACKING JARI MEDIAPIPE
+// ==========================================
+function interpretHandData(results) {
+    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+    // 1. Gambar Background Piring terlebih dahulu
+    if (images.piring.complete) {
+        canvasCtx.drawImage(images.piring, piringAsset.x, piringAsset.y, piringAsset.w, piringAsset.h);
+    }
+
+    // 2. Gambar semua item makanan yang aktif di scene
+    itemsInScene.forEach(item => {
+        if (images[item.type] && images[item.type].complete) {
+            canvasCtx.drawImage(images[item.type], item.x, item.y, item.w, item.h);
+        }
+    });
+
+    // Cek apakah ada tabrakan antar bahan makanan
+    checkCollisions();
+
+    // 3. Proses data tangan dari MediaPipe
+    if (results.multiHandLandmarks && results.multiHandedness) {
+        for (let index = 0; index < results.multiHandLandmarks.length; index++) {
+            const landmarks = results.multiHandLandmarks[index];
+            const handedness = results.multiHandedness[index].label; // 'Left' atau 'Right'
+
+            // Koordinat ujung-ujung jari (skala dikalikan resolusi canvas)
+            // Karena webcam di-mirror, koordinat X dibalik (1 - x) agar presisi dengan gerakan tangan kita
+            const thumbTip =  { x: (1 - landmarks[4].x) * canvasElement.width, y: landmarks[4].y * canvasElement.height };
+            const indexTip =  { x: (1 - landmarks[8].x) * canvasElement.width, y: landmarks[8].y * canvasElement.height };
+            const middleTip = { x: (1 - landmarks[12].x) * canvasElement.width, y: landmarks[12].y * canvasElement.height };
+            const ringTip =   { x: (1 - landmarks[16].x) * canvasElement.width, y: landmarks[16].y * canvasElement.height };
+            
+            // Titik pangkal jari untuk deteksi apakah jari sedang terangkat up/down
+            const indexPip = landmarks[6].y * canvasElement.height;
+            const middlePip = landmarks[10].y * canvasElement.height;
+            const ringPip = landmarks[14].y * canvasElement.height;
+
+            const isIndexUp = indexTip.y < indexPip;
+            const isMiddleUp = middleTip.y < middlePip;
+            const isRingUp = ringTip.y < ringPip;
+
+            // --- FITUR DRAG AND DROP (Gunakan Cubit / Pinch Telunjuk & Jempol) ---
+            const distancePinch = Math.hypot(indexTip.x - thumbTip.x, indexTip.y - thumbTip.y);
+            const isPinching = distancePinch < 40; // Jika jarak jempol & telunjuk dekat
+
+            if (isPinching) {
+                // Gambar indikator pointer cubit
+                canvasCtx.fillStyle = "rgba(0, 255, 0, 0.6)";
+                canvasCtx.beginPath();
+                canvasCtx.arc(indexTip.x, indexTip.y, 15, 0, 2 * Math.PI);
+                canvasCtx.fill();
+
+                if (!activeDraggedItem) {
+                    // Cari item terdekat yang tersentuh pinch
+                    for (let item of itemsInScene) {
+                        if (indexTip.x > item.x && indexTip.x < item.x + item.w &&
+                            indexTip.y > item.y && indexTip.y < item.y + item.h) {
+                            activeDraggedItem = item;
+                            break;
+                        }
+                    }
+                } else {
+                    // Update posisi item mengikuti tangan
+                    activeDraggedItem.x = indexTip.x - activeDraggedItem.w / 2;
+                    activeDraggedItem.y = indexTip.y - activeDraggedItem.h / 2;
+                }
+            } else {
+                activeDraggedItem = null; // Lepaskan drag jika tidak mencubit
+            }
+
+            // --- FITUR SPAWNING (Hanya aktif jika tidak sedang nge-drag/pinch) ---
+            if (!isPinching) {
+                // Gambar pointer titik tracker biasa di ujung telunjuk
+                canvasCtx.fillStyle = (handedness === 'Right') ? "cyan" : "magenta";
+                canvasCtx.beginPath();
+                canvasCtx.arc(indexTip.x, indexTip.y, 8, 0, 2 * Math.PI);
+                canvasCtx.fill();
+
+                // Logika Tangan Kanan (Deteksi OpenCV/MediaPipe melabeli secara terbalik/mirror, disesuaikan visual)
+                if (handedness === 'Left') { // Secara fisik ini Tangan Kanan di layar mirror
+                    if (isIndexUp && !isMiddleUp && !isRingUp) spawnItem('A', indexTip.x, indexTip.y);
+                    if (!isIndexUp && isMiddleUp && !isRingUp) spawnItem('B', middleTip.x, middleTip.y);
+                    if (!isIndexUp && !isMiddleUp && isRingUp) spawnItem('C', ringTip.x, ringTip.y);
+                } 
+                // Logika Tangan Kiri
+                else if (handedness === 'Right') { // Secara fisik ini Tangan Kiri di layar mirror
+                    if (isIndexUp && !isMiddleUp && !isRingUp) spawnItem('D', indexTip.x, indexTip.y);
+                    if (!isIndexUp && isMiddleUp && !isRingUp) spawnItem('E', middleTip.x, middleTip.y);
+                    if (!isIndexUp && !isMiddleUp && isRingUp) spawnItem('F', ringTip.x, ringTip.y);
+                }
+            }
+        }
+    }
+}
+
+// ==========================================
+// SETUP MEDIAPIPE HANDS
+// ==========================================
+const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+    maxNumHands: 2,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.5,
+    minTrackingConfidence: 0.5
+});
+
+hands.onResults(interpretHandData);
+
+const camera = new Camera(videoElement, {
+    onFrame: async () => {
+        await hands.send({ image: videoElement });
+    },
+    width: 640,
+    height: 480
+});
+camera.start();
+</script>
+
+</body>
+</html>
